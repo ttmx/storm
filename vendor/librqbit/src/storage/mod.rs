@@ -180,6 +180,15 @@ pub trait TorrentStorage: Send + Sync {
     fn on_piece_completed(&self, _piece_index: ValidPieceIndex) -> anyhow::Result<()> {
         Ok(())
     }
+
+    /// [Storm patch] Called once every piece of a file has been validated, both when that happens while
+    /// downloading and for the files that are already complete when a torrent is checked.
+    /// From then on the file is only read from (until something writes to it again, which
+    /// a storage has to keep allowing). The filesystem storage uses it to drop its write
+    /// handle: Windows refuses to start an .exe that another process has open for writing.
+    fn on_file_completed(&self, _file_id: usize) -> anyhow::Result<()> {
+        Ok(())
+    }
 }
 
 impl<U: TorrentStorage + ?Sized> TorrentStorage for Box<U> {
@@ -226,6 +235,10 @@ impl<U: TorrentStorage + ?Sized> TorrentStorage for Box<U> {
 
     fn on_piece_completed(&self, piece_id: ValidPieceIndex) -> anyhow::Result<()> {
         (**self).on_piece_completed(piece_id)
+    }
+
+    fn on_file_completed(&self, file_id: usize) -> anyhow::Result<()> {
+        (**self).on_file_completed(file_id)
     }
 }
 

@@ -67,11 +67,11 @@ impl TorrentStorage for FilesystemStorage {
     }
 
     fn pwrite_all(&self, file_id: usize, offset: u64, buf: &[u8]) -> anyhow::Result<()> {
-        let of = self.opened_files.get(file_id).context("no such file")?;
-        #[cfg(windows)]
-        return of.try_mark_sparse()?.pwrite_all(offset, buf);
-        #[cfg(not(windows))]
-        return of.lock_read()?.pwrite_all(offset, buf);
+        self.opened_files
+            .get(file_id)
+            .context("no such file")?
+            .lock_writable()?
+            .pwrite_all(offset, buf)
     }
 
     fn pwrite_all_vectored(
@@ -80,11 +80,11 @@ impl TorrentStorage for FilesystemStorage {
         offset: u64,
         bufs: [IoSlice<'_>; 2],
     ) -> anyhow::Result<usize> {
-        let of = self.opened_files.get(file_id).context("no such file")?;
-        #[cfg(windows)]
-        return of.try_mark_sparse()?.pwrite_all_vectored(offset, bufs);
-        #[cfg(not(windows))]
-        return of.lock_read()?.pwrite_all_vectored(offset, bufs);
+        self.opened_files
+            .get(file_id)
+            .context("no such file")?
+            .lock_writable()?
+            .pwrite_all_vectored(offset, bufs)
     }
 
     fn remove_file(&self, _file_id: usize, filename: &Path) -> anyhow::Result<()> {
@@ -92,10 +92,21 @@ impl TorrentStorage for FilesystemStorage {
     }
 
     fn ensure_file_length(&self, file_id: usize, len: u64) -> anyhow::Result<()> {
-        let f = &self.opened_files.get(file_id).context("no such file")?;
-        #[cfg(windows)]
-        f.try_mark_sparse()?;
-        Ok(f.lock_read()?.set_len(len)?)
+        let f = self.opened_files.get(file_id).context("no such file")?;
+        // Nothing to do is the common case (every resume of a finished torrent), so don't
+        // force a read-only handle back to read/write just to find that out.
+        if f.lock_read()?.metadata()?.len() == len {
+            return Ok(());
+        }
+        Ok(f.lock_writable()?.set_len(len)?)
+    }
+
+    // [Storm patch] See OpenedFile::reopen_read_only().
+    fn on_file_completed(&self, file_id: usize) -> anyhow::Result<()> {
+        self.opened_files
+            .get(file_id)
+            .context("no such file")?
+            .reopen_read_only()
     }
 
     fn take(&self) -> anyhow::Result<Box<dyn TorrentStorage>> {

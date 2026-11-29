@@ -849,11 +849,30 @@ impl TorrentStateLive {
         if let Err(e) = self.files.on_piece_completed(id) {
             debug!(?id, "file storage errored in on_piece_completed(): {e:#}");
         }
+        let completed_files = self.on_piece_completed_locked(id)?;
+
+        // [Storm patch] If we have all the pieces of the file, let the storage reopen it read-only. Out
+        // here, with the state lock released: it's a file open, which an antivirus can
+        // make take a while.
+        for idx in completed_files {
+            if let Err(e) = self.files.on_file_completed(idx) {
+                warn!(
+                    id = self.shared.id,
+                    file_id = idx,
+                    "file storage errored in on_file_completed(): {e:#}"
+                );
+            }
+        }
+        Ok(())
+    }
+
+    // Returns the files this piece was the last missing piece of.
+    fn on_piece_completed_locked(&self, id: ValidPieceIndex) -> anyhow::Result<Vec<usize>> {
+        let mut completed_files = Vec::new();
         let mut g = self.lock_write("on_piece_completed");
         let locked = &mut **g;
         let pieces = locked.get_pieces_mut()?;
 
-        // if we have all the pieces of the file, reopen it read only
         for (idx, file_info) in self
             .metadata
             .file_infos
@@ -862,7 +881,10 @@ impl TorrentStateLive {
             .skip_while(|(_, fi)| !fi.piece_range.contains(&id.get()))
             .take_while(|(_, fi)| fi.piece_range.contains(&id.get()))
         {
-            let _remaining = pieces.update_file_have_on_piece_completed(id, idx, file_info);
+            let remaining = pieces.update_file_have_on_piece_completed(id, idx, file_info);
+            if remaining == 0 && !file_info.attrs.padding {
+                completed_files.push(idx);
+            }
         }
 
         self.streams
@@ -889,7 +911,7 @@ impl TorrentStateLive {
                 self.disconnect_all_peers_that_have_full_torrent();
             }
         }
-        Ok(())
+        Ok(completed_files)
     }
 
     fn disconnect_all_peers_that_have_full_torrent(&self) {

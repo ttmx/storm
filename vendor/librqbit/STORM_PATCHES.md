@@ -39,6 +39,26 @@ for Storm's piece map.
 librqbit doesn't persist the piece picking settings. Storm stores them in its own database
 (`storm-engine/src/db.rs`, table `picking`) and reapplies them at startup.
 
+## Finished files are reopened read-only
+
+Upstream keeps every file open read/write for as long as the torrent is loaded.
+On Windows that stops a downloaded `.exe` from starting ("the file is in use by
+another process"): Windows won't run an image another process has open for writing.
+Upstream left this as a comment ("reopen it read only") in two places.
+
+- `storage/mod.rs`: `TorrentStorage::on_file_completed(file_id)`, a default no-op,
+  forwarded by `Box` and the middlewares (checked in `storage/test_util.rs`).
+- `storage/filesystem/opened_file.rs`: `OpenedFile` tracks whether its handle is
+  writable. `reopen_read_only()` swaps it for a read-only one. `lock_writable()`
+  (which replaces `try_mark_sparse()`) reopens it read/write if anything writes again.
+- `storage/filesystem/fs.rs`: writes go through `lock_writable()`. `ensure_file_length`
+  does nothing if the length is already right, so it doesn't undo the read-only
+  reopen on resume. `on_file_completed` calls `reopen_read_only()`.
+- `torrent_state/live/mod.rs`: `on_piece_completed` reports each file whose last
+  piece this was, after releasing the state lock.
+- `torrent_state/initializing.rs`: after the check, reports the files that are
+  already complete.
+
 ## Upgrading librqbit
 
 Copy the new release over this folder and drop `webui/`, `examples/` and the

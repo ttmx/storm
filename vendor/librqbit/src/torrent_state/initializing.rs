@@ -257,11 +257,21 @@ impl TorrentStateInitializing {
             SF::new(hns.selected_bytes)
         );
 
-        // Ensure file lengths are correct, and reopen read-only.
+        // [Storm patch] Ensure file lengths are correct, and reopen read-only the files we
+        // already have.
         self.shared
             .spawner
             .block_in_place_with_semaphore(|| {
                 for (idx, fi) in self.metadata.file_infos.iter().enumerate() {
+                    if !fi.attrs.padding && chunk_tracker.is_file_finished(fi) {
+                        if let Err(err) = self.files.on_file_completed(idx) {
+                            warn!(
+                                id=?self.shared.id, info_hash = ?self.shared.info_hash,
+                                "Error reopening finished file {:?} read-only: {:#}",
+                                fi.relative_filename, err
+                            );
+                        }
+                    }
                     if self
                         .only_files
                         .as_ref()

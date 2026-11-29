@@ -1,5 +1,5 @@
 use std::{
-    fs::File,
+    fs::{File, OpenOptions},
     io::IoSlice,
     ops::{Deref, DerefMut},
     path::PathBuf,
@@ -135,6 +135,8 @@ struct OpenedFileLocked {
     #[allow(unused)]
     path: PathBuf,
     fd: Option<File>,
+    /// Whether fd was opened with write access; see OpenedFile::reopen_read_only().
+    writable: bool,
     #[cfg(windows)]
     tried_marking_sparse: bool,
 }
@@ -159,11 +161,13 @@ pub(crate) struct OpenedFile {
 }
 
 impl OpenedFile {
+    /// `f` has to have been opened read/write.
     pub fn new(path: PathBuf, f: File) -> Self {
         Self {
             file: RwLock::new(OpenedFileLocked {
                 path,
                 fd: Some(f),
+                writable: true,
                 #[cfg(windows)]
                 tried_marking_sparse: false,
             }),
@@ -196,25 +200,67 @@ impl OpenedFile {
             .ok_or(Error::FsFileIsNone)
     }
 
-    #[cfg(windows)]
-    pub fn try_mark_sparse(&self) -> crate::Result<impl Deref<Target = File>> {
+    /// [Storm patch] Swap the handle for one that can only read. Done once the file is complete, because
+    /// Windows won't run an .exe while another process holds it open for writing ("the
+    /// file is in use by another process"), and seeding keeps the file open indefinitely.
+    /// A no-op for a handle that is already read-only, or for a dummy / taken one.
+    pub fn reopen_read_only(&self) -> anyhow::Result<()> {
+        let mut g = self.file.write();
+        if !g.writable || g.fd.is_none() {
+            return Ok(());
+        }
+        let f = OpenOptions::new()
+            .read(true)
+            .open(&g.path)
+            .with_context(|| format!("error reopening {:?} read-only", g.path))?;
+        g.fd = Some(f);
+        g.writable = false;
+        tracing::debug!(path=?g.path, "reopened read-only");
+        Ok(())
+    }
+
+    /// [Storm patch] The handle, for writing through. If reopen_read_only() dropped write access, it is
+    /// reopened read/write first: a finished file only gets written to again in the rare
+    /// case of a late duplicate chunk or a recheck, and that has to keep working. On
+    /// Windows, also marks the file sparse the first time.
+    pub fn lock_writable(&self) -> anyhow::Result<impl Deref<Target = File>> {
         {
             let g = self.file.read();
-            if g.tried_marking_sparse {
-                return RwLockReadGuard::try_map(g, |f| f.fd.as_ref())
+            #[cfg(windows)]
+            let ready = g.writable && g.tried_marking_sparse;
+            #[cfg(not(windows))]
+            let ready = g.writable;
+            if ready {
+                return Ok(RwLockReadGuard::try_map(g, |f| f.fd.as_ref())
                     .ok()
-                    .ok_or(Error::FsFileIsNone);
+                    .ok_or(Error::FsFileIsNone)?);
             }
         }
         let mut g = self.file.write();
+        if g.fd.is_none() {
+            return Err(Error::FsFileIsNone.into());
+        }
+        if !g.writable {
+            let f = OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(&g.path)
+                .with_context(|| format!("error reopening {:?} read/write", g.path))?;
+            g.fd = Some(f);
+            g.writable = true;
+            tracing::debug!(path=?g.path, "reopened read/write");
+        }
+        #[cfg(windows)]
         if !g.tried_marking_sparse {
             g.tried_marking_sparse = true;
             let f = g.fd.as_ref().ok_or(Error::FsFileIsNone)?;
             let marked = super::sparse::mark_file_sparse(f);
             tracing::debug!(path=?g.path, marked, "marking sparse");
         }
-        let g = parking_lot::RwLockWriteGuard::downgrade(g);
-        Ok(RwLockReadGuard::try_map(g, |f| f.fd.as_ref()).ok().unwrap())
+        let g = RwLockWriteGuard::downgrade(g);
+        Ok(RwLockReadGuard::try_map(g, |f| f.fd.as_ref())
+            .ok()
+            .ok_or(Error::FsFileIsNone)?)
     }
 }
 
@@ -264,6 +310,51 @@ mod tests {
                 assert_eq!(&tmp_buf[..bufsize], buf);
             }
         }
+    }
+
+    // What a user downloading an .exe runs into: while we hold the file open for writing,
+    // Windows refuses to start it (ERROR_SHARING_VIOLATION, "being used by another
+    // process"). Once reopened read-only it runs, and writing still works after.
+    #[cfg(windows)]
+    #[test]
+    fn test_read_only_reopen_lets_windows_run_the_exe() {
+        use std::process::Command;
+
+        use super::OpenedFile;
+
+        const ERROR_SHARING_VIOLATION: i32 = 32;
+
+        let td = TempDir::with_prefix("test_read_only_reopen").unwrap();
+        let exe = td.path().join("whoami.exe");
+        let system = std::env::var_os("SystemRoot").unwrap();
+        std::fs::copy(
+            std::path::Path::new(&system).join("System32").join("whoami.exe"),
+            &exe,
+        )
+        .unwrap();
+        let len = std::fs::metadata(&exe).unwrap().len();
+
+        let f = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&exe)
+            .unwrap();
+        let of = OpenedFile::new(exe.clone(), f);
+
+        let err = Command::new(&exe).output().unwrap_err();
+        assert_eq!(err.raw_os_error(), Some(ERROR_SHARING_VIOLATION), "{err}");
+
+        of.reopen_read_only().unwrap();
+        // Reads keep working through the read-only handle.
+        let mut mz = [0u8; 2];
+        of.lock_read().unwrap().pread_exact(0, &mut mz).unwrap();
+        assert_eq!(&mz, b"MZ");
+        let out = Command::new(&exe).output().unwrap();
+        assert!(out.status.success(), "{out:?}");
+
+        // A write after that gets a writable handle back rather than failing.
+        of.lock_writable().unwrap().pwrite_all(len, b"x").unwrap();
+        assert_eq!(std::fs::metadata(&exe).unwrap().len(), len + 1);
     }
 
     #[test]
